@@ -1,0 +1,233 @@
+generator client {
+  provider        = "prisma-client"
+  output          = "../generated/prisma"
+  previewFeatures = ["fullTextSearch"]
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ──────────────────────────────────────────────
+// Enums
+// ──────────────────────────────────────────────
+
+enum UserRole {
+  USER
+  ADMIN
+}
+
+enum UserStatus {
+  ACTIVE
+  INACTIVE
+  SUSPENDED
+  BANNED
+}
+
+enum MessageRole {
+  USER
+  ASSISTANT
+  SYSTEM
+  TOOL
+}
+
+// ──────────────────────────────────────────────
+// NextAuth Required Models
+// ──────────────────────────────────────────────
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String  @map("user_id")
+  type              String
+  provider          String
+  providerAccountId String  @map("provider_account_id")
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@index([userId])
+  @@map("accounts")
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique @map("session_token")
+  userId       String   @map("user_id")
+  expires      DateTime
+
+  // Device tracking
+  ipAddress    String?  @map("ip_address")
+  userAgent    String?  @map("user_agent")
+  deviceType   String?  @map("device_type")
+  os           String?
+  browser      String?
+
+  lastActive   DateTime @default(now()) @map("last_active")
+  createdAt    DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("sessions")
+}
+
+model VerificationToken {
+  identifier String
+  token      String
+  expires    DateTime
+
+  @@unique([identifier, token])
+  @@map("verification_tokens")
+}
+
+// ──────────────────────────────────────────────
+// Core User Model (extended for credentials & admin)
+// ──────────────────────────────────────────────
+
+model User {
+  id            String     @id @default(cuid())
+  name          String?
+  email         String?    @unique
+  emailVerified DateTime?  @map("email_verified")
+  image         String?
+  password      String?    // for credential-based auth (optional)
+  role          UserRole   @default(USER)
+  status        UserStatus @default(ACTIVE)
+
+  // Tokens for email verification & password reset
+  emailVerificationToken       String?   @unique @map("email_verification_token")
+  emailVerificationTokenExpiry DateTime? @map("email_verification_token_expiry")
+  forgetPasswordToken          String?   @unique @map("forget_password_token")
+  forgetPasswordTokenExpiry    DateTime? @map("forget_password_token_expiry")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  accounts       Account[]
+  sessions       Session[]
+  profile        Profile?          // one-to-one
+  chatSessions   ChatSession[]
+  modelUsages   ModelUsage[]
+
+  @@index([email])
+
+  @@map("users")
+}
+
+// ──────────────────────────────────────────────
+// Dynamic Public‑Facing Profile (editable by admin)
+// ──────────────────────────────────────────────
+
+model Profile {
+  id        String   @id @default(cuid())
+
+  // One-to-one with User
+  userId    String   @unique @map("user_id")
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // General info
+  bio       String?  @db.Text
+  mood      String?  @map("mood")               // e.g., "Building oneman 🚀"
+  status    String?  @map("status")              // custom status message
+
+  // CV / Resume
+  cvLink    String?  @map("cv_link")             // URL to PDF / hosted resume
+
+  // Social links
+  linkedin  String?
+  x         String?
+  github    String?
+
+  // Display picture override (if different from User.image)
+  avatarUrl String?  @map("avatar_url")
+
+  // Timestamps
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt @map("last_updated")
+
+  @@map("profiles")
+}
+
+// ──────────────────────────────────────────────
+// AI Chat System
+// ──────────────────────────────────────────────
+
+model ChatSession {
+  id        String    @id @default(cuid())
+  userId    String    @map("user_id")
+  title     String?                        // can be auto‑generated from first message
+  isArchived Boolean  @default(false) @map("is_archived")
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  user      User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messages  ChatMessage[]
+  modelUsages   ModelUsage[]
+
+  metadata   Json?  
+  @@index([userId])
+  @@map("chat_sessions")
+}
+
+model ChatMessage {
+  id           String      @id @default(cuid())
+  sessionId    String      @map("session_id")
+  parentId     String?     @map("parent_id")          // for future branching / threaded replies
+
+  // Message content
+  role         MessageRole
+  content      String      @db.Text
+
+  // Token usage & model info (for tracking costs & performance)
+  model        String?                              // e.g., "groq/llama3-8b-8192"
+  inputTokens  Int?        @map("input_tokens")
+  outputTokens Int?        @map("output_tokens")
+  totalTokens  Int?        @map("total_tokens")     // can be derived but stored for convenience
+
+  // If you later want to store tool calls / function invocations
+  metadata     Json?                               // flexible extra data (timings, sources for RAG)
+
+  createdAt    DateTime    @default(now())
+
+  parent       ChatMessage?  @relation("MessageBranch", fields: [parentId], references: [id])
+  children     ChatMessage[] @relation("MessageBranch")
+
+  session      ChatSession   @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  modelUsages   ModelUsage[]
+
+  @@index([sessionId])
+  @@index([parentId])
+  @@map("chat_messages")
+}
+
+model ModelUsage {
+  id           String   @id @default(cuid())
+  userId       String   @map("user_id")
+  sessionId    String?  @map("session_id")
+  messageId    String?  @map("message_id")
+  model        String
+  inputTokens  Int      @map("input_tokens")
+  outputTokens Int      @map("output_tokens")
+  totalTokens  Int      @map("total_tokens")
+  requestId    String?  @map("request_id")          // for idempotency / debug
+  success      Boolean  @default(true)
+  error        String?
+  createdAt    DateTime @default(now())
+
+  user         User          @relation(fields: [userId], references: [id])
+  session      ChatSession?  @relation(fields: [sessionId], references: [id])
+  message      ChatMessage?  @relation(fields: [messageId], references: [id])
+
+  @@index([userId, createdAt])
+  @@index([model, createdAt])
+  @@map("model_usage")
+}
